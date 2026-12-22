@@ -1,0 +1,93 @@
+name: Segurança do Projeto IARA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: projeto-iara-security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks-incremental:
+    name: Gitleaks (apenas novos diffs — histórico preservado)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Instalar Gitleaks (binário fixado + verificação SHA-256)
+        env:
+          GITLEAKS_VERSION: "8.24.2"
+          GITLEAKS_SHA256: "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+        run: |
+          set -euo pipefail
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          rm -f /tmp/gitleaks.tar.gz
+          gitleaks version
+
+      - name: Verificar apenas commits novos (sem reescrever histórico)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            echo "Verificando commits do PR: ${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            gitleaks git --log-opts="${PR_BASE_SHA}..${PR_HEAD_SHA}" --redact --no-banner --exit-code 1 .
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            if [ "${PUSH_BEFORE_SHA}" = "0000000000000000000000000000000000000000" ] || [ -z "${PUSH_BEFORE_SHA}" ]; then
+              echo "Push inicial detectado; verificando apenas arquivos atuais (sem histórico antigo)."
+              gitleaks dir --redact --no-banner --exit-code 1 .
+            else
+              echo "Verificando commits do push: ${PUSH_BEFORE_SHA}..${PUSH_AFTER_SHA}"
+              gitleaks git --log-opts="${PUSH_BEFORE_SHA}..${PUSH_AFTER_SHA}" --redact --no-banner --exit-code 1 .
+            fi
+          else
+            echo "Execução manual; verificando arquivos atuais (sem histórico antigo)."
+            gitleaks dir --redact --no-banner --exit-code 1 .
+          fi
+
+  dependency-audit:
+    name: Pip-audit (runtime e dev separados)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Instalar pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pip-audit>=2.9.0"
+
+      # Bloqueante para qualquer nova vulnerabilidade.
+      # Única exceção temporária: CVE-2026-137940 (Pillow < 13.1.0, sem release
+      # >=13.1.0 disponível no PyPI em 2026-12-22; app não usa PIL/ImageMath).
+      # Remover --ignore-vuln assim que pillow>=13.1.0 estiver disponível.
+      - name: Auditar dependências de runtime (requirements.txt)
+        run: |
+          python -m pip_audit -r requirements.txt --ignore-vuln CVE-2026-137940 --desc off
+
+      - name: Auditar dependências de desenvolvimento (requirements-dev.txt)
+        run: |
+          python -m pip_audit -r requirements-dev.txt --desc off
