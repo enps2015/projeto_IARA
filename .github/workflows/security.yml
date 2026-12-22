@@ -24,40 +24,46 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Instalar Gitleaks (binário fixado)
+      - name: Instalar Gitleaks (binário fixado + verificação SHA-256)
         env:
           GITLEAKS_VERSION: "8.24.2"
-        run: |
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
-          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
-          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
-          gitleaks version
-
-      - name: Verificar apenas alterações novas (sem reescrever histórico)
+          GITLEAKS_SHA256: "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE_SHA="${{ github.event.pull_request.base.sha }}"
-            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
-            echo "Verificando diff do PR: ${BASE_SHA}...${HEAD_SHA}"
-            git diff --unified=0 "${BASE_SHA}...${HEAD_SHA}" | gitleaks stdin --redact --no-banner
-          elif [ "${{ github.event_name }}" = "push" ]; then
-            BEFORE_SHA="${{ github.event.before }}"
-            AFTER_SHA="${{ github.sha }}"
-            if [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || [ -z "$BEFORE_SHA" ]; then
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          rm -f /tmp/gitleaks.tar.gz
+          gitleaks version
+
+      - name: Verificar apenas commits novos (sem reescrever histórico)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            echo "Verificando commits do PR: ${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            gitleaks git --log-opts="${PR_BASE_SHA}..${PR_HEAD_SHA}" --redact --no-banner --exit-code 1 .
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            if [ "${PUSH_BEFORE_SHA}" = "0000000000000000000000000000000000000000" ] || [ -z "${PUSH_BEFORE_SHA}" ]; then
               echo "Push inicial detectado; verificando apenas arquivos atuais (sem histórico antigo)."
-              gitleaks dir . --redact --no-banner
+              gitleaks dir --redact --no-banner --exit-code 1 .
             else
-              echo "Verificando diff do push: ${BEFORE_SHA}..${AFTER_SHA}"
-              git diff --unified=0 "${BEFORE_SHA}..${AFTER_SHA}" | gitleaks stdin --redact --no-banner
+              echo "Verificando commits do push: ${PUSH_BEFORE_SHA}..${PUSH_AFTER_SHA}"
+              gitleaks git --log-opts="${PUSH_BEFORE_SHA}..${PUSH_AFTER_SHA}" --redact --no-banner --exit-code 1 .
             fi
           else
             echo "Execução manual; verificando arquivos atuais (sem histórico antigo)."
-            gitleaks dir . --redact --no-banner
+            gitleaks dir --redact --no-banner --exit-code 1 .
           fi
 
   dependency-audit:
-    name: Pip-audit (runtime requirements.txt)
+    name: Pip-audit (runtime e dev separados)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -74,10 +80,14 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "pip-audit>=2.9.0"
 
-      # Relatório visível no CI. Mantido em aviso controlado enquanto
-      # CVEs legadas de streamlit==1.46.1 / pillow==11.3.0 aguardam aprovação
-      # de upgrade (fora do escopo da Onda 1).
-      - name: Auditar dependências de runtime
+      # Temporariamente não bloqueante enquanto CVEs legadas de
+      # streamlit==1.46.1 / pillow==11.3.0 aguardam aprovação de upgrade
+      # (plano de retirada em docs/architecture/audits/dependency-vulnerability-inventory.md).
+      - name: Auditar dependências de runtime (requirements.txt)
         continue-on-error: true
         run: |
           python -m pip_audit -r requirements.txt --desc off
+
+      - name: Auditar dependências de desenvolvimento (requirements-dev.txt)
+        run: |
+          python -m pip_audit -r requirements-dev.txt --desc off
