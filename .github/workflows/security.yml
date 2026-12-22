@@ -1,0 +1,83 @@
+name: Segurança do Projeto IARA
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: projeto-iara-security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gitleaks-incremental:
+    name: Gitleaks (apenas novos diffs — histórico preservado)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Instalar Gitleaks (binário fixado)
+        env:
+          GITLEAKS_VERSION: "8.24.2"
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Verificar apenas alterações novas (sem reescrever histórico)
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_SHA="${{ github.event.pull_request.base.sha }}"
+            HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+            echo "Verificando diff do PR: ${BASE_SHA}...${HEAD_SHA}"
+            git diff --unified=0 "${BASE_SHA}...${HEAD_SHA}" | gitleaks stdin --redact --no-banner
+          elif [ "${{ github.event_name }}" = "push" ]; then
+            BEFORE_SHA="${{ github.event.before }}"
+            AFTER_SHA="${{ github.sha }}"
+            if [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ] || [ -z "$BEFORE_SHA" ]; then
+              echo "Push inicial detectado; verificando apenas arquivos atuais (sem histórico antigo)."
+              gitleaks dir . --redact --no-banner
+            else
+              echo "Verificando diff do push: ${BEFORE_SHA}..${AFTER_SHA}"
+              git diff --unified=0 "${BEFORE_SHA}..${AFTER_SHA}" | gitleaks stdin --redact --no-banner
+            fi
+          else
+            echo "Execução manual; verificando arquivos atuais (sem histórico antigo)."
+            gitleaks dir . --redact --no-banner
+          fi
+
+  dependency-audit:
+    name: Pip-audit (runtime requirements.txt)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Instalar pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "pip-audit>=2.9.0"
+
+      # Relatório visível no CI. Mantido em aviso controlado enquanto
+      # CVEs legadas de streamlit==1.46.1 / pillow==11.3.0 aguardam aprovação
+      # de upgrade (fora do escopo da Onda 1).
+      - name: Auditar dependências de runtime
+        continue-on-error: true
+        run: |
+          python -m pip_audit -r requirements.txt --desc off
