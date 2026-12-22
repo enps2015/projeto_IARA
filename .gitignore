@@ -1,9 +1,27 @@
-# Arquivos de configuração sensíveis
+# Arquivos de configuração sensíveis e credenciais
 .streamlit/secrets.toml
 .env
 *.env
 .env.local
 .env.production
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*service-account*.json
+*service_account*.json
+
+# Ambientes virtuais Python
+.venv/
+venv/
+env/
+
+# Camadas futuras de dados volumosos (ADR-002)
+data/raw/
+data/bronze/
+data/silver/
+data/gold/
 
 # Arquivos de cache e temporários
 __pycache__/
